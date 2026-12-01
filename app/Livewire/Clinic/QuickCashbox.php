@@ -365,8 +365,7 @@ class QuickCashbox extends Component
                 $cashboxSession
             );
 
-            $end = $cashboxSession->closed_at
-                ?? now();
+            $end = $this->sessionEndAt($cashboxSession);
 
             $paymentsQuery = $company
                 ->treatmentPayments()
@@ -375,7 +374,7 @@ class QuickCashbox extends Component
                     $branch->id
                 )
                 ->whereBetween(
-                    'created_at',
+                    'paid_at',
                     [$start, $end]
                 )
                 ->when($clientSearch !== '', fn ($query) => $query->whereHas('client', fn ($clientQuery) => $clientQuery
@@ -385,7 +384,7 @@ class QuickCashbox extends Component
             $productSalesQuery = $company
                 ->productSales()
                 ->where('branch_id', $branch->id)
-                ->whereBetween('created_at', [$start, $end])
+                ->whereBetween('sold_at', [$start, $end])
                 ->when($clientSearch !== '', fn ($query) => $query
                     ->where('buyer_name', 'like', "%{$clientSearch}%")
                     ->orWhere('buyer_nit', 'like', "%{$clientSearch}%")
@@ -648,9 +647,22 @@ class QuickCashbox extends Component
 
     private function visibleCashboxSession(Company $company, Branch $branch, Carbon $day): ?CashboxSession
     {
+        if ($this->selectedShiftId !== '') {
+            $selected = $company->cashboxSessions()
+                ->with(['openedBy', 'closedBy'])
+                ->where('branch_id', $branch->id)
+                ->whereDate('business_date', $day->toDateString())
+                ->find((int) $this->selectedShiftId);
+
+            if ($selected) {
+                return $selected;
+            }
+        }
+
         return $company->cashboxSessions()
             ->with(['openedBy', 'closedBy'])
             ->where('branch_id', $branch->id)
+            ->whereDate('business_date', $day->toDateString())
             ->where('status', 'open')
             ->first()
             ?? $company->cashboxSessions()
@@ -704,9 +716,9 @@ class QuickCashbox extends Component
             totals: [
                 ...$totals,
                 'opening_amount' => (float) $session->opening_amount,
-                'expected_cash_amount' => (float) $session->expected_cash_amount,
+                'expected_cash_amount' => (float) $session->opening_amount + $totals['net_cash'],
                 'counted_cash_amount' => (float) $session->counted_cash_amount,
-                'cash_difference' => (float) $session->cash_difference,
+                'cash_difference' => (float) $session->counted_cash_amount - ((float) $session->opening_amount + $totals['net_cash']),
             ],
             session: $session,
         );
@@ -737,9 +749,9 @@ class QuickCashbox extends Component
                     totals: [
                         ...$totals,
                         'opening_amount' => (float) $session->opening_amount,
-                        'expected_cash_amount' => (float) $session->expected_cash_amount,
+                        'expected_cash_amount' => (float) $session->opening_amount + $totals['net_cash'],
                         'counted_cash_amount' => (float) $session->counted_cash_amount,
-                        'cash_difference' => (float) $session->cash_difference,
+                        'cash_difference' => (float) $session->counted_cash_amount - ((float) $session->opening_amount + $totals['net_cash']),
                     ],
                     session: $session,
                 );
@@ -959,33 +971,33 @@ class QuickCashbox extends Component
 
     private function paymentsForSession(CashboxSession $session)
     {
-        $end = $session->closed_at ?? now();
+        $end = $this->sessionEndAt($session);
         $start = $this->sessionStartAt($session);
 
         return $session->company->treatmentPayments()
             ->with(['client', 'splits', 'items'])
             ->where('branch_id', $session->branch_id)
-            ->whereBetween('created_at', [$start, $end])
-            ->latest('created_at')
+            ->whereBetween('paid_at', [$start, $end])
+            ->latest('paid_at')
             ->get();
     }
 
     private function productSalesForSession(CashboxSession $session)
     {
-        $end = $session->closed_at ?? now();
+        $end = $this->sessionEndAt($session);
         $start = $this->sessionStartAt($session);
 
         return $session->company->productSales()
             ->with(['buyer', 'soldBy', 'items'])
             ->where('branch_id', $session->branch_id)
-            ->whereBetween('created_at', [$start, $end])
-            ->latest('created_at')
+            ->whereBetween('sold_at', [$start, $end])
+            ->latest('sold_at')
             ->get();
     }
 
     private function expensesForSession(CashboxSession $session)
     {
-        $end = $session->closed_at ?? now();
+        $end = $this->sessionEndAt($session);
         $start = $this->sessionStartAt($session);
 
         return $session->company->expenses()
@@ -995,6 +1007,16 @@ class QuickCashbox extends Component
             ->whereBetween('spent_at', [$start, $end])
             ->latest('spent_at')
             ->get();
+    }
+
+    private function sessionEndAt(CashboxSession $session): Carbon
+    {
+        $dayEnd = $session->business_date->copy()->endOfDay();
+
+        // A late close must not pull the following day's receipts into this box.
+        return $session->closed_at && $session->closed_at->lt($dayEnd)
+            ? $session->closed_at
+            : $dayEnd;
     }
 
     private function sessionStartAt(CashboxSession $session): Carbon

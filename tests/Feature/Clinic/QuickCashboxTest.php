@@ -3,6 +3,8 @@
 namespace Tests\Feature\Clinic;
 
 use App\Livewire\Clinic\QuickCashbox;
+use App\Livewire\Clinic\CashboxSummary;
+use App\Livewire\Dashboard\HomeSummary;
 use App\Models\Appointment;
 use App\Models\Branch;
 use App\Models\BusinessType;
@@ -19,6 +21,12 @@ use Tests\TestCase;
 class QuickCashboxTest extends TestCase
 {
     use RefreshDatabase;
+
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+        parent::tearDown();
+    }
 
     public function test_cashbox_opens_closes_once_and_assigns_mixed_payments_to_services_then_products(): void
     {
@@ -114,9 +122,11 @@ class QuickCashboxTest extends TestCase
             ->assertSee('Caja cerrada')
             ->call('closeCashbox')
             ->assertSee('Primero debes abrir la caja')
-            ->call('previewPrint')
+            ->call('setHistoryTab', 'services')
             ->assertSee('Limpieza facial')
+            ->call('setHistoryTab', 'products')
             ->assertSee('Mascarilla facial')
+            ->call('previewPrint')
             ->assertSee('Cierre de caja')
             ->assertViewHas('printSummary');
 
@@ -144,6 +154,166 @@ class QuickCashboxTest extends TestCase
             'reprint_count' => 1,
         ]);
         Carbon::setTestNow();
+    }
+
+    public function test_payment_recorded_today_for_yesterday_is_only_in_yesterdays_cashbox_and_ticket(): void
+    {
+        Carbon::setTestNow('2026-12-01 10:00:00');
+        [$admin, $company, $branch] = $this->companyContext('late-payment');
+        $this->actingAs($admin);
+        session(['active_branch_id' => $branch->id]);
+        $yesterday = $company->cashboxSessions()->create([
+            'branch_id' => $branch->id, 'business_date' => '2026-11-30',
+            'shift_number' => 1, 'status' => 'closed', 'opened_by_user_id' => $admin->id,
+            'opened_at' => '2026-11-30 08:00:00', 'closed_at' => '2026-11-30 23:59:00',
+        ]);
+        $today = $company->cashboxSessions()->create([
+            'branch_id' => $branch->id, 'business_date' => '2026-12-01',
+            'shift_number' => 1, 'status' => 'open', 'opened_by_user_id' => $admin->id,
+            'opened_at' => '2026-12-01 08:00:00',
+        ]);
+        $late = $this->paymentForDate($company, $branch, $admin, '2026-11-30 17:00:00', 100, 'Cobro de ayer');
+        $this->paymentForDate($company, $branch, $admin, '2026-12-01 09:00:00', 25, 'Cobro de hoy');
+
+        $this->assertTrue($late->created_at->isToday());
+        $box = Livewire::test(QuickCashbox::class)->call('open')
+            ->assertViewHas('cashTotal', 25.0)
+            ->assertViewHas('payments', fn ($payments) => ! $payments->contains('id', $late->id))
+            ->assertDontSee('Cobro de ayer')
+            ->set('selectedDate', '2026-11-30')
+            ->assertViewHas('cashTotal', 100.0)
+            ->assertViewHas('payments', fn ($payments) => $payments->contains('id', $late->id))
+            ->call('previewPrint')->assertHasNoErrors();
+        $this->assertSame('30/11/2026', $box->get('ticketPreview')['business_date']);
+        $this->assertSame(100.0, (float) $box->get('ticketPreview')['totals']['cash']);
+        $this->assertSame(100.0, (float) $box->get('ticketPreview')['totals']['expected_cash_amount']);
+        // Reprinting uses corrected receipts while preserving the recorded count.
+        $box->call('previewPrint')->assertHasNoErrors();
+        $this->assertSame(100.0, (float) $box->get('ticketPreview')['totals']['expected_cash_amount']);
+
+        Livewire::test(CashboxSummary::class)
+            ->set('selectedDate', '2026-11-30')->assertViewHas('cashTotal', 100.0)
+            ->set('selectedDate', '2026-12-01')->assertViewHas('cashTotal', 25.0);
+        Livewire::test(HomeSummary::class)
+            ->assertViewHas('cashbox', fn ($totals) => $totals['cash'] === 25.0);
+
+        $box->set('selectedDate', '2026-12-01')->call('closeCashbox')->assertHasNoErrors();
+        $this->assertSame('25.00', $today->fresh()->cash_total);
+        $this->assertSame(25.0, (float) $box->get('ticketPreview')['totals']['cash']);
+    }
+
+    public function test_late_closure_does_not_include_payments_from_the_next_business_day(): void
+    {
+        Carbon::setTestNow('2026-12-01 10:00:00');
+        [$admin, $company, $branch] = $this->companyContext('midnight-close');
+        $this->actingAs($admin);
+        session(['active_branch_id' => $branch->id]);
+        $session = $company->cashboxSessions()->create([
+            'branch_id' => $branch->id, 'business_date' => '2026-11-30',
+            'shift_number' => 1, 'status' => 'open', 'opened_by_user_id' => $admin->id,
+            'opened_at' => '2026-11-30 08:00:00',
+        ]);
+        $this->paymentForDate($company, $branch, $admin, '2026-11-30 23:59:00', 40, 'Ultimo cobro ayer');
+        $this->paymentForDate($company, $branch, $admin, '2026-12-01 00:00:00', 60, 'Primer cobro hoy');
+
+        $box = Livewire::test(QuickCashbox::class)->call('open')
+            ->set('selectedDate', '2026-11-30')
+            ->assertViewHas('cashTotal', 40.0)
+            ->call('closeCashbox')->assertHasNoErrors();
+        $this->assertSame('40.00', $session->fresh()->cash_total);
+        $this->assertSame(40.0, (float) $box->get('ticketPreview')['totals']['cash']);
+        $box->set('selectedDate', '2026-12-01')->assertViewHas('cashTotal', 60.0)
+            ->call('previewPrint')->assertHasNoErrors();
+        $this->assertSame('01/12/2026', $box->get('ticketPreview')['business_date']);
+        $this->assertSame(60.0, (float) $box->get('ticketPreview')['totals']['cash']);
+    }
+
+    public function test_printing_today_does_not_use_yesterdays_open_box(): void
+    {
+        Carbon::setTestNow('2026-12-01 10:00:00');
+        [$admin, $company, $branch] = $this->companyContext('print-selected-day');
+        $this->actingAs($admin);
+        session(['active_branch_id' => $branch->id]);
+        $company->cashboxSessions()->create([
+            'branch_id' => $branch->id, 'business_date' => '2026-11-30',
+            'shift_number' => 1, 'status' => 'open', 'opened_by_user_id' => $admin->id,
+            'opened_at' => '2026-11-30 08:00:00',
+        ]);
+        $this->paymentForDate($company, $branch, $admin, '2026-11-30 17:00:00', 100, 'Cobro de ayer');
+        $box = Livewire::test(QuickCashbox::class)->call('open')
+            ->assertViewHas('cashTotal', 0.0)->call('previewPrint')->assertHasNoErrors();
+        $this->assertSame('01/12/2026', $box->get('ticketPreview')['business_date']);
+        $this->assertSame(0.0, (float) $box->get('ticketPreview')['totals']['cash']);
+    }
+
+    public function test_payment_is_not_counted_in_both_shifts_when_entered_later(): void
+    {
+        Carbon::setTestNow('2026-12-01 18:00:00');
+        [$admin, $company, $branch] = $this->companyContext('late-shift-payment');
+        $this->actingAs($admin);
+        session(['active_branch_id' => $branch->id]);
+        $first = $company->cashboxSessions()->create([
+            'branch_id' => $branch->id, 'business_date' => '2026-12-01',
+            'shift_number' => 1, 'status' => 'closed', 'opened_by_user_id' => $admin->id,
+            'opened_at' => '2026-12-01 08:00:00', 'closed_at' => '2026-12-01 12:00:00',
+        ]);
+        $second = $company->cashboxSessions()->create([
+            'branch_id' => $branch->id, 'business_date' => '2026-12-01',
+            'shift_number' => 2, 'status' => 'open', 'opened_by_user_id' => $admin->id,
+            'opened_at' => '2026-12-01 12:01:00',
+        ]);
+        $this->paymentForDate($company, $branch, $admin, '2026-12-01 09:00:00', 35, 'Turno uno');
+        $this->paymentForDate($company, $branch, $admin, '2026-12-01 14:00:00', 15, 'Turno dos');
+        $box = Livewire::test(QuickCashbox::class)
+            ->set('selectedShiftId', (string) $first->id)->assertViewHas('cashTotal', 35.0)
+            ->call('previewPrint')->assertHasNoErrors();
+        $this->assertSame(35.0, (float) $box->get('ticketPreview')['totals']['cash']);
+        $this->assertSame(1, $box->get('ticketPreview')['shift_number']);
+        $box->set('selectedShiftId', (string) $second->id)->assertViewHas('cashTotal', 15.0)
+            ->call('previewPrint')->assertHasNoErrors();
+        $this->assertSame(15.0, (float) $box->get('ticketPreview')['totals']['cash']);
+    }
+
+    public function test_product_sales_also_use_sale_date_instead_of_creation_date(): void
+    {
+        Carbon::setTestNow('2026-12-01 10:00:00');
+        [$admin, $company, $branch] = $this->companyContext('late-product-sale');
+        $this->actingAs($admin);
+        session(['active_branch_id' => $branch->id]);
+        foreach (['2026-11-30', '2026-12-01'] as $date) {
+            $company->cashboxSessions()->create([
+                'branch_id' => $branch->id, 'business_date' => $date,
+                'shift_number' => 1, 'status' => 'closed', 'opened_by_user_id' => $admin->id,
+                'opened_at' => $date.' 08:00:00', 'closed_at' => $date.' 23:00:00',
+            ]);
+            $company->productSales()->create([
+                'branch_id' => $branch->id, 'sold_by_user_id' => $admin->id,
+                'received_by_user_id' => $admin->id, 'buyer_name' => 'Venta '.$date,
+                'subtotal' => 30, 'paid_amount' => 30, 'cash_amount' => 20, 'qr_amount' => 10,
+                'method' => 'mixed', 'sold_at' => $date.' 09:00:00',
+            ]);
+        }
+        $box = Livewire::test(QuickCashbox::class)
+            ->assertViewHas('cashTotal', 20.0)->assertViewHas('qrTotal', 10.0)
+            ->set('selectedDate', '2026-11-30')
+            ->assertViewHas('cashTotal', 20.0)->assertViewHas('qrTotal', 10.0)
+            ->call('previewPrint')->assertHasNoErrors();
+        $this->assertSame(20.0, (float) $box->get('ticketPreview')['totals']['cash']);
+        $this->assertSame(10.0, (float) $box->get('ticketPreview')['totals']['qr']);
+    }
+
+    private function paymentForDate(Company $company, Branch $branch, User $user, string $date, float $amount, string $name): TreatmentPayment
+    {
+        $client = $company->clients()->create(['branch_id' => $branch->id, 'full_name' => $name]);
+        $payment = $company->treatmentPayments()->create([
+            'branch_id' => $branch->id, 'client_id' => $client->id,
+            'received_by_user_id' => $user->id, 'amount' => $amount,
+            'method' => 'cash', 'paid_at' => $date,
+        ]);
+        $payment->splits()->create(['method' => 'cash', 'amount' => $amount]);
+        $payment->items()->create(['type' => 'service', 'name' => $name, 'quantity' => 1, 'unit_price' => $amount, 'total' => $amount]);
+
+        return $payment;
     }
 
     private function companyContext(string $slug): array
