@@ -5,6 +5,7 @@ namespace Tests\Feature\Clinic;
 use App\Livewire\Clinic\QuickCashbox;
 use App\Livewire\Clinic\CashboxSummary;
 use App\Livewire\Dashboard\HomeSummary;
+use App\Livewire\Finance\ExpenseManager;
 use App\Models\Appointment;
 use App\Models\Branch;
 use App\Models\BusinessType;
@@ -300,6 +301,62 @@ class QuickCashboxTest extends TestCase
             ->call('previewPrint')->assertHasNoErrors();
         $this->assertSame(20.0, (float) $box->get('ticketPreview')['totals']['cash']);
         $this->assertSame(10.0, (float) $box->get('ticketPreview')['totals']['qr']);
+    }
+
+    public function test_cash_expenses_follow_the_shift_open_when_they_are_registered(): void
+    {
+        Carbon::setTestNow('2026-12-10 08:00:00');
+        [$admin, $company, $branch] = $this->companyContext('expenses-by-shift');
+        $this->actingAs($admin);
+        session(['active_branch_id' => $branch->id]);
+        $box = Livewire::test(QuickCashbox::class)->call('open')->call('openCashbox');
+        $expense = Livewire::test(ExpenseManager::class);
+        $type = $company->expenseTypes()->where('slug', 'gasto-de-caja')->firstOrFail();
+
+        Carbon::setTestNow('2026-12-10 10:00:00');
+        $expense->call('createExpense')
+            ->set('expenseTypeId', $type->id)
+            ->set('expenseAmount', '15')
+            ->set('expenseReference', 'Gasto de la manana')
+            ->call('saveExpense')->assertHasNoErrors();
+
+        Carbon::setTestNow('2026-12-10 12:00:00');
+        $box->call('closeCashbox')->assertHasNoErrors()->call('closePrintPreview');
+        $first = $company->cashboxSessions()->where('shift_number', 1)->firstOrFail();
+        $this->assertSame('15.00', $first->expense_total);
+
+        Carbon::setTestNow('2026-12-10 13:00:00');
+        $box->set('openingAmount', '50')->call('openCashbox')->assertHasNoErrors();
+        $second = $company->cashboxSessions()->where('shift_number', 2)->firstOrFail();
+        $expense->call('createExpense')
+            ->set('expenseTypeId', $type->id)
+            ->set('expenseAmount', '25')
+            ->set('expenseReference', 'Gasto de la tarde')
+            ->call('saveExpense')->assertHasNoErrors();
+        $expense->call('createExpense')
+            ->set('expenseTypeId', $type->id)
+            ->set('expenseAmount', '40')
+            ->set('expenseSpentAt', '2026-12-09')
+            ->call('saveExpense')->assertHasNoErrors();
+
+        $box->call('setHistoryTab', 'expenses')
+            ->assertViewHas('cashboxExpenseTotal', 25.0)
+            ->assertSee('Gasto de la tarde')
+            ->assertDontSee('Gasto de la manana')
+            ->set('selectedShiftId', (string) $first->id)
+            ->assertViewHas('cashboxExpenseTotal', 15.0)
+            ->assertDontSee('Gasto de la tarde')
+            ->set('selectedShiftId', (string) $second->id)
+            ->call('previewPrint')->assertHasNoErrors();
+        $this->assertSame(25.0, (float) $box->get('ticketPreview')['totals']['expenses']);
+        $this->assertCount(1, $box->get('ticketPreview')['expenses']);
+
+        Carbon::setTestNow('2026-12-10 18:00:00');
+        $box->call('closeCashbox')->assertHasNoErrors();
+        $second->refresh();
+        $this->assertSame('25.00', $second->expense_total);
+        $this->assertSame('25.00', $second->expected_cash_amount);
+        $this->assertSame(25.0, (float) $box->get('ticketPreview')['totals']['expenses']);
     }
 
     private function paymentForDate(Company $company, Branch $branch, User $user, string $date, float $amount, string $name): TreatmentPayment

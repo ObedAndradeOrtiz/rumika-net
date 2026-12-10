@@ -389,23 +389,7 @@ class QuickCashbox extends Component
                     ->where('buyer_name', 'like', "%{$clientSearch}%")
                     ->orWhere('buyer_nit', 'like', "%{$clientSearch}%")
                     ->orWhere('buyer_phone', 'like', "%{$clientSearch}%"));
-            $expenses = $company
-                ->expenses()
-                ->with([
-                    'type',
-                    'staffUser',
-                    'createdBy'
-                ])
-                ->where(
-                    'branch_id',
-                    $branch->id
-                )
-                ->whereBetween(
-                    'spent_at',
-                    [$start, $end]
-                )
-                ->latest('spent_at')
-                ->get();
+            $expenses = $this->expensesForSession($cashboxSession, cashboxOnly: false);
         } else {
             $paymentsQuery = $company
                 ->treatmentPayments()
@@ -995,17 +979,33 @@ class QuickCashbox extends Component
             ->get();
     }
 
-    private function expensesForSession(CashboxSession $session)
+    private function expensesForSession(CashboxSession $session, bool $cashboxOnly = true)
     {
-        $end = $this->sessionEndAt($session);
-        $start = $this->sessionStartAt($session);
-
-        return $session->company->expenses()
-            ->with(['type', 'createdBy'])
+        $date = $session->business_date->toDateString();
+        $shifts = $session->company->cashboxSessions()
             ->where('branch_id', $session->branch_id)
-            ->where('source', 'cashbox')
-            ->whereBetween('spent_at', [$start, $end])
-            ->latest('spent_at')
+            ->whereDate('business_date', $date)
+            ->orderBy('shift_number')
+            ->get(['id', 'shift_number', 'opened_at', 'created_at']);
+        $firstShift = $shifts->first()?->is($session);
+        $nextShift = $shifts->first(fn (CashboxSession $shift) => $shift->shift_number > $session->shift_number);
+        $openedAt = $session->opened_at ?? $session->created_at;
+        $nextOpenedAt = $nextShift?->opened_at ?? $nextShift?->created_at;
+
+        // The accounting date selects the day. Opening times partition that day's expense entries.
+        return $session->company->expenses()
+            ->with(['type', 'staffUser', 'createdBy'])
+            ->where('branch_id', $session->branch_id)
+            ->whereDate('spent_at', $date)
+            ->when($cashboxOnly, fn ($query) => $query->where('source', 'cashbox'))
+            ->when(! $firstShift && $openedAt, fn ($query) => $query->where('created_at', '>=', $openedAt))
+            ->when($nextOpenedAt, fn ($query) => $query->where(function ($query) use ($nextOpenedAt, $firstShift) {
+                $query->where('created_at', '<', $nextOpenedAt);
+                if ($firstShift) {
+                    $query->orWhereNull('created_at');
+                }
+            }))
+            ->latest('created_at')
             ->get();
     }
 
